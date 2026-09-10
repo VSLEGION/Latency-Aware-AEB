@@ -1,0 +1,1 @@
+run_id,date,git_sha,device,model,precision,input_res,seed,sequence_ids,latency_p50_ms,latency_p99_ms,accuracy_metric,accuracy_value,ttc_mae_s,brake_timing_err_s,missed_brakes,false_brakes_per_km,ego_speed_bin,notes
