@@ -10,7 +10,7 @@ San José State University, Fall 2026 · Instructor: Dr. Kaikai Liu
 | **Research lanes** | #6 Safety and Evaluation · #2 End-to-End Driving (behavior metrics) |
 | **Hardware** | Jetson TX1 (FP32/FP16) · RTX 5070 Ti Laptop 12 GB (development) · Jetson Orin (requested) |
 | **Data** | KITTI |
-| **Proposal** | [`docs/proposal.pdf`](docs/proposal.pdf) |
+| **Proposal** | [`docs/proposal.pdf`](docs/249_ISA_Proposal_VaishanthSrinivasan.pdf) |
 
 ---
 
