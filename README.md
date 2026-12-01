@@ -1,93 +1,171 @@
-# Latency-Aware Evaluation of Monocular Perception for Embedded Emergency Braking
+# Milliseconds to Meters
+### Latency-Aware Evaluation of Monocular Perception for Embedded Emergency Braking
 
-CMPE 249 — Intelligent Autonomous Systems
-San José State University, Fall 2026 · Instructor: Dr. Kaikai Liu
+CMPE 249 — Intelligent Autonomous Systems · San José State University, Fall 2026
+Instructor: Dr. Kaikai Liu
 
 | | |
 |---|---|
 | **Author** | Vaishanth Srinivasan (019156930) — solo |
-| **Track** | Deployment (primary), Research (secondary) |
-| **Research lanes** | #6 Safety and Evaluation · #2 End-to-End Driving (behavior metrics) |
-| **Hardware** | Jetson TX1 (FP32/FP16) · RTX 5070 Ti Laptop 12 GB (development) · Jetson Orin (requested) |
-| **Data** | KITTI |
-| **Proposal** | [`docs/proposal.pdf`](docs/249_ISA_Proposal_VaishanthSrinivasan.pdf) |
+| **Data** | KITTI Tracking (training split, 21 sequences) |
+| **Hardware** | HPC GPU (H1) · RTX 5070 Ti laptop (H2) · 4-thread CPU embedded *proxy* (H3) · Jetson TX1 (H4, optional) |
+| **Proposal** | [`docs/249_ISA_Proposal_VaishanthSrinivasan.pdf`](docs/249_ISA_Proposal_VaishanthSrinivasan.pdf) |
 
 ---
 
-## Abstract
+## The claim (one sentence)
 
-Automatic emergency braking (AEB) is now mandated on new light vehicles in the United States, and in mass-market implementations it runs on a single forward camera and a power-constrained embedded processor. Recent work has established that inference latency changes which perception model is best: Tanaka et al. show that accounting for latency can reverse model rankings outright, with BEVFormer exceeding PointPillars in conventional mAP (41.7 vs. 39.0) yet falling far behind once latency is included (18.3 vs. 38.0 latency-aware mAP).
+> **Ranking perception models by accuracy is not the same as ranking them by braking safety.** Inference latency turns directly into stopping distance, and the speed `v*` at which a faster, less-accurate model becomes the *safer* choice depends on the hardware.
 
-What remains unexamined is that this reordering cannot be a fixed property of a model pair. Latency converts into lost stopping distance at a rate proportional to vehicle speed — at 30 m/s, every 100 ms consumes 3 m — so the safest choice of model must itself depend on how fast the vehicle is travelling.
+The braking model is a fixed **measuring instrument** — a standard, published physics model. This project does **not** propose a new collision-avoidance system, a better detector, or any trained model. It holds the instrument fixed and varies only the **model**, the **precision**, and the **hardware**.
 
-This project measures true inference latency for monocular perception models at several numeric precisions on embedded hardware, injects that latency into a physics-based braking decision, and asks **at what speed** the safer choice flips from an accurate model to a fast one. Results are reported as braking outcomes derived from vehicle dynamics rather than as detection accuracy. A null result that bounds the crossover is treated as a valid outcome.
-
-> **Scope disclaimer.** Collision avoidance systems are mature and widely deployed. This work does *not* propose a new one. It uses a standard, physics-based braking model as an **evaluation instrument** to test whether current perception-model selection criteria predict safety outcomes on embedded hardware.
+**Falsifiability.** The claim fails if no crossover exists in the observed speed range, if the ordering is invariant to precision, or if `v*` is identical across devices. Each is a reportable outcome.
 
 ---
 
-## Central claim
+## Two honesty notes (read these first)
 
-> The ranking of perception models by deployment safety is **speed-dependent**. There exists a vehicle speed `v*` above which a lower-precision, lower-accuracy model produces better braking outcomes than a higher-accuracy one, and `v*` depends on the hardware generation.
-
-**Falsifiability.** The claim fails if no crossover exists within the observed speed range, if the ordering is invariant to precision, or if `v*` is identical across devices. Each is a reportable outcome.
+1. **Collision outcomes are *computed*, not observed.** Replayed KITTI footage cannot react to a braking decision, so safety is derived from the braking model, not measured in the world. That is exactly why the braking model is a fixed, published instrument, and why results are shown under a sensitivity sweep (and, in Phase B, three decision rules).
+2. **The CPU run is a *proxy* for embedded-class compute, not a measured embedded board.** The 4-thread CPU point (`cpu4_embedded_proxy`) stands in for a power-limited processor; it is not a Jetson. A real Jetson TX1 point (H4) can be appended later via `--hardware-name`.
 
 ---
 
-## Architecture
+## Method (the braking math)
+
+Scenario: the ego car drives at speed **v** toward a **stopped** vehicle (worst case for AEB). For model *m* on hardware *h*:
+
+| Symbol | Meaning |
+|---|---|
+| `R_m` | **Detection horizon** — farthest range the model reliably sees cars (from KITTI labels + detections) |
+| `t_mh` | Perception latency, **p99** (slowest 1% of frames), measured on device |
+| `t_drop` | Camera-sync wait: `(k-1)·max(0, p50 − 0.1)`, with k = 3 confirmation frames at 10 Hz |
+| `t_sys` | Fixed system delay = `0.2 + (k-1)·0.1 = 0.4 s` (same for all) |
+| `a` | Max braking deceleration = `6.0 m/s²` (swept ±20%: 4.8–7.2) |
 
 ```
-   video frames ──► M0  Perception (pretrained: detector + tracker + depth)
-                         │
-                    M1  State estimator — Kalman filter → state + covariance
-                         │
-                    M2  Optical kinematics — τ = s/ṡ, bearing rate
-                         │
-                    M3  Metric grounding — three independent range routes
-                         │
-                    M5  Collision dynamics — CPA, minimum separation
-                         │
-   M4 Ego model  ───────►│
-   M8 Latency    ───────►│
-                    M6  Braking requirement — d = v·t_lat + v²/2a + margin
-                         │
-                         ▼
-                  BRAKE / NO BRAKE
+T_mh  = t_mh + t_drop + t_sys                      # total delay
+S(v)  = v·T_mh + v² / (2a)                          # distance needed to stop
+M(v)  = R_m − S(v)                                  # safety margin; ≥ 0 = stops in time
+v_max = a · ( −T_mh + sqrt(T_mh² + 2·R_m/a) )       # fastest speed that still stops
+
+v* = (R_A − R_B) / (T_A − T_B)                       # crossover: A accurate+slow vs B fast
 ```
 
-M1–M6 and M8 are built from scratch. M0 is entirely pretrained. **No model is trained in this project.**
+**The key insight:** `a` and `t_sys` *cancel* out of `v*`, so the crossover is driven only by **(range gained) / (latency added)**. A fast GPU gives a tiny latency gap → `v*` is unrealistically high (accuracy wins). Slow embedded-class hardware gives a big latency gap → `v*` falls into real driving speeds (speed wins). If `T_A ≤ T_B` there is no crossover (A dominates); reported as `none`.
+
+All of this lives in [`src/braking.py`](src/braking.py) and is unit-tested in [`tests/test_braking.py`](tests/test_braking.py).
 
 ---
 
-## Scope tiers
+## Pipeline
 
-Cut order fixed in advance so schedule pressure removes the intended items.
+```
+KITTI frames ─► detect.py ─► metrics.py ─► analyze.py ─► plots.py
+ (kitti.py)     YOLO dets     AP50, R_m     T_mh, v_max   F1–F5
+                              recall-range   v*, ranks
+                 latency.py ─────────────────┘
+                 p50 / p99 per hardware
+```
 
-### Tier 1 — core (a complete project on its own)
-- [ ] Detector + tracker running on KITTI sequences
-- [ ] M1 Kalman state estimator
-- [ ] M2 looming time-to-collision, validated against LiDAR ground truth
-- [ ] M3 range via known-size prior + one depth network
-- [ ] M4 ego speed from KITTI OXTS
-- [ ] M6 stopping-distance braking decision
-- [ ] Reproduce the L-mAP-versus-latency relationship of Tanaka et al. in the monocular 2D setting
-- [ ] 3 perception models timed on Jetson TX1, FP32 vs FP16
-- [ ] Ranking comparison: accuracy vs braking outcome
-- [ ] Speed sweep → crossover speed `v*`
-- [ ] Report, presentation, demo video
+| Module | Role |
+|---|---|
+| [`src/kitti.py`](src/kitti.py) | Load KITTI Tracking labels/calib/frames; GT boxes + ranges + ignore regions |
+| [`src/detect.py`](src/detect.py) | Run pretrained YOLO (COCO weights) → detections CSV per config |
+| [`src/metrics.py`](src/metrics.py) | IoU matching, AP50 (VOC), recall-vs-range, detection horizon `R_m` |
+| [`src/latency.py`](src/latency.py) | p50/p99 timing per hardware; saves raw samples for Phase B |
+| [`src/braking.py`](src/braking.py) | The braking math above (pure, fixed instrument) |
+| [`src/analyze.py`](src/analyze.py) | Join accuracy + latency → `v_max`, pairwise `v*`, ranks, sensitivity sweeps |
+| [`src/plots.py`](src/plots.py) | Figures F1–F5 |
 
-### Tier 2 — targets A+
-- [ ] RSS as a second decision rule
-- [ ] p99 tail latency rather than mean
-- [ ] Sensitivity analysis: does the conclusion survive ±20% error in assumed `a_max`?
-- [ ] Third independent range route (ground plane) as a consistency check
+**No training.** Detectors are COCO-pretrained (`yolo11n/s/m`, fallback `yolov8n/s/m`). COCO car/bus/truck are treated as one "vehicle" class and matched class-agnostically against KITTI Car/Van.
 
-### Tier 3 — stretch; becomes Future Work if undone
-- [ ] Jetson Orin arm: INT8, DLA, second hardware generation
-- [ ] Uncertainty propagation through the decision layer (M7)
-- [ ] Residual (grey-box) learning on the physics estimator
-- [ ] Differentiable decision layer — train perception *for braking*, not for mAP
-- [ ] Corruption robustness (fog, rain, low light, motion blur)
+---
+
+## Data
+
+KITTI Tracking **training** split, all 21 sequences (0000–0020, ~8k frames). Download is registration-gated (cvlibs.net); check `/data/cmpe249-fa26` on the HPC first.
+
+- **Ground truth** = classes **Car, Van**, occlusion ≤ 1. GT range = `sqrt(x² + z²)` from the 3D label (camera frame).
+- **Ignore** (neither TP nor FP) = **Truck, DontCare**, plus heavily/fully occluded (2/3) Car/Van.
+- Detections kept as "vehicle" = COCO **car(2), bus(5), truck(7)**.
+
+---
+
+## Results
+
+Every number is produced by a script and lives in a CSV under `results/` — **no number is hand-typed** (BUILD_SPEC rule 5). After a run:
+
+| File | Contents |
+|---|---|
+| `results/ap.csv` | AP50 + `R_m` per config |
+| `results/recall_range.csv` | recall per 5 m range bin |
+| `results/latency.csv` | p50/p99/mean per hardware |
+| `results/braking.csv` | `R_m`, `T_mh`, `v_max` per config |
+| `results/crossovers.csv` | pairwise `v*` per hardware |
+| `results/ranks.csv` | AP rank vs `v_max` rank (the rank flip) |
+| `results/sensitivity.csv`, `results/vstar_scale.csv` | sweeps over `a` and latency scale |
+
+Figures (`figures/`, 300 dpi): **F1** accuracy vs latency · **F2** detection horizon · **F3 (main result)** safety margin vs speed with crossovers · **F4** rank table · **F5** `v*` vs latency scale.
+
+The headline check: on the fast GPU the AP ranking and the `v_max` ranking **agree** (accuracy wins); on the CPU embedded proxy they **flip** (speed wins), and `analyze.py` prints this verdict per hardware.
+
+---
+
+## How to reproduce (Phase A)
+
+**Environment (HPC head node — GPU nodes have no internet):**
+```bash
+bash env/setup_hpc.sh          # conda env "ms2m", deps, pre-fetch YOLO weights
+# edit configs/exp.yaml: set paths.data_root to the KITTI location
+```
+
+**1 · Braking math (no GPU needed):**
+```bash
+pytest tests/ -q
+```
+
+**2 · Check the KITTI loader:**
+```bash
+python -m src.kitti --data-root $DATA_ROOT --samples 3   # writes figures/check_gt_*.png
+```
+
+**3 · Detections (GPU, all 6 configs):**
+```bash
+sbatch slurm/detect.sbatch
+```
+
+**4 · Accuracy + detection horizon:**
+```bash
+python -m src.metrics --config configs/exp.yaml --data-root $DATA_ROOT
+```
+
+**5 · Latency (run per hardware):**
+```bash
+sbatch slurm/latency.sbatch                                              # H1 HPC GPU
+python -m src.latency --model yolo11n --prec fp32 --device cpu --cpu-threads 4 --data-root $DATA_ROOT   # H3 CPU proxy
+```
+
+**6 · Braking analysis:**
+```bash
+python -m src.analyze --config configs/exp.yaml
+```
+
+**7 · Figures:**
+```bash
+python -m src.plots --results results --figures figures
+```
+
+Every run appends one row to `experiments/runs.csv` (timestamp, git hash, device, model, precision, output file) — **no result counts without a row.**
+
+---
+
+## Known limitations
+
+1. **Counterfactual braking.** Outcomes are computed from a fixed braking model over replayed footage, not observed; the system never actuates. Bounded by the `a` ±20% and latency-scale sweeps (and, in Phase B, three decision rules).
+2. **CPU proxy, not a measured embedded board.** `cpu4_embedded_proxy` approximates power-limited compute; it is not a Jetson. H4 leaves a hook to append a real board.
+3. **Stationary-obstacle scenario.** Only a stopped lead vehicle (worst case for AEB) is modeled; moving-lead dynamics are out of scope for Phase A.
+4. **A single dataset.** KITTI is daytime, clear, mostly urban. Latency matters most at highway speed, so claims are bounded to the observed range (a typical-highway 30 m/s point is reported separately in Phase B).
+5. **No INT8.** Only FP32 and FP16 are measured. INT8/TensorRT is stretch-only (BUILD_SPEC 10.8).
 
 ---
 
@@ -96,62 +174,23 @@ Cut order fixed in advance so schedule pressure removes the intended items.
 ```
 .
 ├── README.md
-├── docs/
-│   ├── proposal.pdf            # Canvas submission
-│   ├── literature_survey.md    # annotated survey, 14 sources
-│   └── novelty_audit.md        # AI novelty & feasibility audit
-├── src/
-│   ├── m0_perception/          # detector, tracker, depth wrappers
-│   ├── m1_state/               # Kalman filter
-│   ├── m2_optical/             # looming TTC, bearing rate
-│   ├── m3_range/               # metric grounding
-│   ├── m4_ego/                 # ego state from OXTS
-│   ├── m5_collision/           # CPA, threat assessment
-│   ├── m6_braking/             # decision rules
-│   ├── m8_latency/             # on-device timing harness
-│   └── eval/                   # ranking comparison, sweeps, plots
-├── experiments/
-│   └── runs.csv                # one row per run — see below
-├── configs/
-└── notebooks/
-```
-
-## Experiment logging
-
-Every run appends one row to `experiments/runs.csv`, committed to git. **No result counts unless it has a row.**
-
-```
-run_id, date, git_sha, device, model, precision, input_res, seed,
-sequence_ids, latency_p50_ms, latency_p99_ms, accuracy_metric,
-accuracy_value, ttc_mae_s, brake_timing_err_s, missed_brakes,
-false_brakes_per_km, ego_speed_bin, notes
+├── BUILD_SPEC.md              # the 3-day build plan this repo implements
+├── configs/exp.yaml           # models, precisions, braking constants, paths
+├── env/requirements.txt  env/setup_hpc.sh
+├── src/                       # kitti, detect, metrics, latency, braking, analyze, plots
+├── slurm/detect.sbatch  slurm/latency.sbatch
+├── tests/                     # braking, kitti, detect, metrics, latency, analyze, plots
+├── results/  figures/         # produced by the scripts
+├── experiments/runs.csv       # one row per run
+└── docs/                      # proposal, literature survey, novelty audit
 ```
 
 ---
 
-## Reproducibility
+## Phase B (A+ extensions) and future work
 
-- All perception models are pretrained and public. No model is trained here.
-- Data: KITTI, public, with splits documented in `configs/`.
-- Seeds fixed and logged; reported numbers are medians over ≥3 runs with dispersion.
-- Device state at measurement time (power mode, clocks, thermal) recorded with every latency figure.
-
-## Known limitations
-
-1. **Outcomes are counterfactual.** Replayed footage does not change when the system decides to brake, so collision avoidance is computed from the braking model rather than observed. Tested against a ±20% perturbation of `a_max`.
-2. **KITTI is daytime, clear, mostly urban.** Latency matters most at highway speed; claims are bounded to the observed range.
-3. **Degradations are synthetic.** Simulated fog/rain/blur is not real weather.
-4. **Open loop.** The decision is computed, never executed.
-5. **TX1 cannot do INT8.** Maxwell (compute 5.3) lacks `DP4A`, so FP32→FP16 stands in for the precision axis unless the Orin becomes available.
-
-## Status
-
-| Item | State |
-|---|---|
-| Proposal package | Complete |
-| Environment setup | In progress |
-| Tier 1 | Not started |
+Gated on F3 existing with real numbers, in order (BUILD_SPEC §10): bootstrap confidence intervals · streaming AP · three monocular range routes · tracker + Kalman + looming TTC · three decision rules (stopping-distance, RSS, AEB-TTC) · real KITTI-speed exposure · p50-vs-p99. **Stretch:** TensorRT INT8, a real Jetson TX1 latency point, IEEE-style report draft.
 
 ## References
 
-Full annotated survey with all 14 verified sources: [`docs/literature_survey.md`](docs/literature_survey.md)
+Full annotated survey: [`docs/literature_survey.md`](docs/literature_survey.md). Streaming perception baseline: Li, Wang & Ramanan, *Towards Streaming Perception*, ECCV 2020.
