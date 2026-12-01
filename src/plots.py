@@ -233,6 +233,30 @@ def fig_vstar_scale(results_dir, figures_dir):
     return _save(fig, figures_dir, "F5_vstar_scale.png")
 
 
+# --- F6: AP vs streaming AP (Phase B 10.2) ----------------------------------
+def fig_streaming_ap(results_dir, figures_dir):
+    sa = _read(results_dir, "streaming_ap.csv")
+    if sa is None:
+        return None
+    sa = sa.copy()
+    sa["config"] = sa["model"].astype(str) + "_" + sa["prec"].astype(str)
+    hardwares = list(dict.fromkeys(sa["hardware"]))
+    fig, axes = plt.subplots(1, len(hardwares), figsize=(6 * len(hardwares), 5),
+                             squeeze=False, sharey=True)
+    for ax, hw in zip(axes[0], hardwares):
+        sub = sa[sa["hardware"] == hw]
+        x = np.arange(len(sub))
+        ax.bar(x - 0.2, sub["ap50"], 0.4, label="AP50", color="#1f77b4")
+        ax.bar(x + 0.2, sub["sap50"], 0.4, label="sAP50", color="#d62728")
+        ax.set_xticks(x)
+        ax.set_xticklabels(sub["config"], rotation=30, ha="right", fontsize=9)
+        ax.set_title(hw)
+        ax.set_ylabel("AP")
+        ax.legend()
+    fig.suptitle("Offline AP vs streaming AP (latency-aware)", fontsize=16, y=1.02)
+    return _save(fig, figures_dir, "F6_streaming_ap.png")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Render all figures (Step 7).")
     ap.add_argument("--results", default="results")
@@ -245,6 +269,7 @@ def main(argv=None):
     fig_safety_margin(args.results, args.figures)
     fig_rank_table(args.results, args.figures)
     fig_vstar_scale(args.results, args.figures)
+    fig_streaming_ap(args.results, args.figures)
     print("done.")
 
 
