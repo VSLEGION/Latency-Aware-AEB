@@ -31,7 +31,7 @@ from typing import Callable, List, Optional, Sequence
 
 import numpy as np
 
-from src import kitti, runlog
+from src import engines, kitti, runlog
 
 LATENCY_HEADER = ["timestamp", "hardware", "device_name", "model", "prec",
                   "imgsz", "n", "p50_ms", "p99_ms", "mean_ms", "min_ms", "std_ms"]
@@ -71,8 +71,28 @@ def resolve_hardware_name(device: str, cpu_threads: int = 4,
 
 
 def validate_precision(device: str, prec: str) -> None:
-    if str(device).lower().startswith("cpu") and prec == "fp16":
-        raise ValueError("fp16 is GPU-only; the H3 CPU proxy runs fp32 (BUILD_SPEC Step 5)")
+    if str(device).lower().startswith("cpu") and prec != "fp32":
+        raise ValueError(f"{prec} is GPU-only; the CPU proxy runs fp32 (BUILD_SPEC Step 5)")
+
+
+def gpu_thermal(is_cpu: bool):
+    """(temp_C, sm_clock_MHz) from nvidia-smi, or None (cpu / unavailable).
+
+    The laptop timing protocol logs this before/after each config because a hot
+    GPU throttles and that noise lands straight in p99.
+    """
+    if is_cpu:
+        return None
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=temperature.gpu,clocks.sm",
+             "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL).decode().strip().splitlines()[0]
+        t, c = [x.strip() for x in out.split(",")[:2]]
+        return (float(t), float(c))
+    except Exception:
+        return None
 
 
 def measure_latency(
@@ -154,7 +174,8 @@ def run_latency(model_name: str, prec: str, data_root: str, cfg: dict,
                 warmup: int = 50, timed: int = 500, n_frames: int = 200,
                 hardware_name: Optional[str] = None,
                 out_csv: str = "results/latency.csv",
-                raw_dir: str = "results/latency_raw") -> dict:
+                raw_dir: str = "results/latency_raw",
+                repeat: int = 1, pause_s: float = 0.0) -> dict:
     import torch  # lazy
     from ultralytics import YOLO
 
@@ -163,14 +184,15 @@ def run_latency(model_name: str, prec: str, data_root: str, cfg: dict,
     if is_cpu:
         torch.set_num_threads(cpu_threads)
 
-    imgsz = int(cfg.get("imgsz", 1280))
+    weights = engines.weights_path(model_name, prec, cfg)
+    imgsz = engines.parse_imgsz(cfg)
     sequences = cfg.get("sequences") or kitti.list_sequences(data_root)
     frames = collect_frames(data_root, sequences, n_frames)
     if not frames:
         raise SystemExit(f"No frames found under {data_root}")
 
-    model = YOLO(f"{model_name}.pt")
-    half = prec == "fp16"
+    model = YOLO(weights)
+    half = prec == "fp16" and str(weights).endswith(".pt")  # .pt fallback only
     ul_device = "cpu" if is_cpu else 0
 
     def predict_fn(path):
@@ -183,20 +205,35 @@ def run_latency(model_name: str, prec: str, data_root: str, cfg: dict,
         sync_fn = torch.cuda.synchronize
         gpu_name = torch.cuda.get_device_name(0)
 
-    samples = measure_latency(predict_fn, frames, warmup, timed, sync_fn)
-    stats = compute_stats(samples)
+    # Laptop protocol: run `repeat` times (cooldown between), keep the median
+    # run by p50; log GPU thermals and the p50 spread across runs.
+    runs = []
+    for rep in range(max(1, repeat)):
+        if rep > 0 and pause_s > 0:
+            time.sleep(pause_s)
+        pre = gpu_thermal(is_cpu)
+        samples = measure_latency(predict_fn, frames, warmup, timed, sync_fn)
+        post = gpu_thermal(is_cpu)
+        runs.append((compute_stats(samples), samples, pre, post))
+    runs.sort(key=lambda r: r[0]["p50_ms"])
+    stats, samples, pre, post = runs[len(runs) // 2]
+    p50s = [r[0]["p50_ms"] for r in runs]
+    spread = (max(p50s) - min(p50s)) / min(p50s) if len(p50s) > 1 and min(p50s) > 0 else 0.0
+
     hw = resolve_hardware_name("cpu" if is_cpu else device, cpu_threads,
                                hardware_name, gpu_name)
     raw_path = save_raw(samples, raw_dir, hw, model_name, prec)
     write_latency_csv(out_csv, hw, gpu_name or ("cpu" if is_cpu else "gpu"),
-                      model_name, prec, imgsz, stats)
+                      model_name, prec, engines.imgsz_label(imgsz), stats)
     runlog.append_run(
-        device=hw, model=model_name, precision=prec, input_res=imgsz,
+        device=hw, model=model_name, precision=prec,
+        input_res=engines.imgsz_label(imgsz),
         latency_p50_ms=round(stats["p50_ms"], 3),
         latency_p99_ms=round(stats["p99_ms"], 3),
-        notes=f"latency.py -> {out_csv}; raw={raw_path}; n={stats['n']}",
+        notes=(f"latency.py -> {out_csv}; raw={raw_path}; n={stats['n']}; "
+               f"repeat={repeat} p50_spread={spread:.1%} thermal_pre={pre} post={post}"),
     )
-    return {"stats": stats, "hardware": hw, "raw": raw_path}
+    return {"stats": stats, "hardware": hw, "raw": raw_path, "p50_spread": spread}
 
 
 def _load_cfg(path: str) -> dict:
@@ -213,7 +250,7 @@ def _load_cfg(path: str) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Perception latency p50/p99 (Step 5).")
     ap.add_argument("--model", required=True)
-    ap.add_argument("--prec", required=True, choices=["fp32", "fp16"])
+    ap.add_argument("--prec", required=True, choices=["fp32", "fp16", "int8"])
     ap.add_argument("--config", default="configs/exp.yaml")
     ap.add_argument("--data-root", default=None)
     ap.add_argument("--device", default="cuda:0", help="cuda:0 or cpu")
@@ -223,6 +260,10 @@ def main(argv=None):
     ap.add_argument("--n-frames", type=int, default=200)
     ap.add_argument("--hardware-name", default=None,
                     help="override label, e.g. jetson_tx1 (H4)")
+    ap.add_argument("--repeat", type=int, default=2,
+                    help="run the config N times, keep the median (laptop protocol)")
+    ap.add_argument("--pause", type=float, default=30.0,
+                    help="cooldown seconds between repeats")
     ap.add_argument("--out", default="results/latency.csv")
     ap.add_argument("--raw-dir", default="results/latency_raw")
     args = ap.parse_args(argv)
@@ -236,8 +277,13 @@ def main(argv=None):
         args.model, args.prec, data_root, cfg, device=args.device,
         cpu_threads=args.cpu_threads, warmup=args.warmup, timed=args.timed,
         n_frames=args.n_frames, hardware_name=args.hardware_name,
-        out_csv=args.out, raw_dir=args.raw_dir)
+        out_csv=args.out, raw_dir=args.raw_dir,
+        repeat=args.repeat, pause_s=args.pause)
     s = out["stats"]
+    spread = out.get("p50_spread", 0.0)
+    if spread > 0.10:
+        print(f"  WARNING: p50 varied {spread:.0%} across repeats — thermal noise; "
+              f"consider a longer pause / cooler run")
     print(f"{out['hardware']}  {args.model}_{args.prec}: "
           f"p50={s['p50_ms']:.2f}ms  p99={s['p99_ms']:.2f}ms  "
           f"mean={s['mean_ms']:.2f}ms  (n={s['n']}) -> {out['raw']}")

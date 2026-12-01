@@ -28,7 +28,7 @@ try:
 except Exception:  # pragma: no cover
     yaml = None
 
-from src import kitti, runlog
+from src import engines, kitti, runlog
 
 DET_HEADER = ["seq", "frame", "x1", "y1", "x2", "y2", "score", "cls"]
 DEFAULT_VEHICLE_CLASSES = (2, 5, 7)  # COCO car, bus, truck
@@ -89,14 +89,17 @@ def run_config(
     """
     from ultralytics import YOLO  # lazy: needs GPU env
 
-    half = prec == "fp16"
-    imgsz = int(cfg.get("imgsz", 1280))
+    weights = engines.weights_path(model_name, prec, cfg)
+    imgsz = engines.parse_imgsz(cfg)
+    # fp16/int8 use TensorRT engines (precision baked in); half only applies to a
+    # .pt fallback for fp16.
+    half = prec == "fp16" and str(weights).endswith(".pt")
     conf = float(cfg.get("conf_ap", 0.001))
     iou = float(cfg.get("iou_nms", 0.7))
     veh = cfg.get("coco_vehicle_classes", DEFAULT_VEHICLE_CLASSES)
     seqs = cfg.get("sequences", kitti.list_sequences(data_root))
 
-    model = YOLO(f"{model_name}.pt")
+    model = YOLO(weights)
     rows: List[tuple] = []
     for seq in seqs:
         n = 0
@@ -118,7 +121,8 @@ def run_config(
 
     runlog.append_run(
         device=hardware or f"gpu{device}", model=model_name, precision=prec,
-        input_res=imgsz, sequence_ids=";".join(str(s) for s in seqs),
+        input_res=engines.imgsz_label(imgsz),
+        sequence_ids=";".join(str(s) for s in seqs),
         notes=f"detect.py -> {path} rows={len(rows)} conf={conf} iou={iou}",
     )
     return path, len(rows)
@@ -134,7 +138,7 @@ def _load_cfg(path: str) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Run YOLO detections over KITTI (Step 3).")
     ap.add_argument("--model", required=True, help="e.g. yolo11n / yolo11s / yolo11m")
-    ap.add_argument("--prec", required=True, choices=["fp32", "fp16"])
+    ap.add_argument("--prec", required=True, choices=["fp32", "fp16", "int8"])
     ap.add_argument("--config", default="configs/exp.yaml")
     ap.add_argument("--data-root", default=None, help="override paths.data_root")
     ap.add_argument("--out", default="results/detections")

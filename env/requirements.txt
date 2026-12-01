@@ -1,9 +1,10 @@
 # Milliseconds to Meters — Python environment (BUILD_SPEC Section 3)
-# Python 3.10 / 3.11 on the SJSU HPC. Install on the head node (GPU nodes
-# have no internet). Pin torch/torchvision to the CUDA build the cluster
-# README specifies.
-torch
-torchvision
+# Laptop: RTX 5070 Ti (Blackwell, compute 12.0) in WSL2, Python 3.11.
+#
+# IMPORTANT: torch/torchvision must come from the CUDA 12.8 (cu128) or newer
+# wheel index, or they will NOT see the 5070 Ti. Install those separately, e.g.:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# (check pytorch.org for the current command), THEN install the rest below.
 ultralytics
 numpy
 pandas
@@ -12,3 +13,8 @@ pyyaml
 tqdm
 opencv-python-headless
 pytest
+
+# TensorRT (FP16/INT8 engines) — needs a Blackwell-capable build (10.8+):
+tensorrt
+onnx
+onnxslim

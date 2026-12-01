@@ -76,12 +76,16 @@ def match_frame(
     ignore_boxes: np.ndarray,
     iou_thr: float = IOU_THR,
     ignore_ioa_thr: float = IGNORE_IOA_THR,
-) -> Tuple[np.ndarray, np.ndarray]:
+    return_gt_idx: bool = False,
+):
     """Greedy match for one frame.
 
     Returns:
         det_label : (Nd,) array of "tp" / "fp" / "ignore"
         gt_matched: (Ng,) bool array, True where a GT was matched by some TP
+    If return_gt_idx is True, also returns det_gt: (Nd,) int array giving, for
+    each TP detection, the index of the GT it matched (-1 otherwise). This lets
+    callers (e.g. range_routes.py) pair a detection with its GT's range.
     """
     det_boxes = np.asarray(det_boxes, dtype=float).reshape(-1, 4)
     det_scores = np.asarray(det_scores, dtype=float).reshape(-1)
@@ -91,8 +95,9 @@ def match_frame(
     Nd, Ng = len(det_boxes), len(gt_boxes)
     det_label = np.array(["fp"] * Nd, dtype=object)
     gt_matched = np.zeros(Ng, dtype=bool)
+    det_gt = np.full(Nd, -1, dtype=int)
     if Nd == 0:
-        return det_label, gt_matched
+        return (det_label, gt_matched, det_gt) if return_gt_idx else (det_label, gt_matched)
 
     ious = iou_matrix(det_boxes, gt_boxes) if Ng else np.zeros((Nd, 0))
     ioas = ioa_matrix(det_boxes, ignore_boxes) if len(ignore_boxes) else np.zeros((Nd, 0))
@@ -109,13 +114,14 @@ def match_frame(
             if best_g >= 0:
                 det_label[di] = "tp"
                 gt_matched[best_g] = True
+                det_gt[di] = best_g
                 matched = True
         if not matched:
             if ioas.shape[1] and ioas[di].max() >= ignore_ioa_thr:
                 det_label[di] = "ignore"
             else:
                 det_label[di] = "fp"
-    return det_label, gt_matched
+    return (det_label, gt_matched, det_gt) if return_gt_idx else (det_label, gt_matched)
 
 
 # --- average precision (VOC all-point) --------------------------------------

@@ -33,3 +33,6 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local dry-run outputs (synthetic)
+smoke_out/

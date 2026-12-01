@@ -8,7 +8,8 @@ Instructor: Dr. Kaikai Liu
 |---|---|
 | **Author** | Vaishanth Srinivasan (019156930) — solo |
 | **Data** | KITTI Tracking (training split, 21 sequences) |
-| **Hardware** | HPC GPU (H1) · RTX 5070 Ti laptop (H2) · 4-thread CPU embedded *proxy* (H3) · Jetson TX1 (H4, optional) |
+| **Hardware** | Laptop RTX 5070 Ti GPU — fp32 / fp16-TRT / int8-TRT (H1) · 4-thread CPU *proxy* (H2) · 2-thread CPU *proxy* (H3) · HPC GPU / Jetson TX1 (H4, optional) |
+| **Runs on** | The student's laptop (Windows + WSL2); no cluster required |
 | **Proposal** | [`docs/249_ISA_Proposal_VaishanthSrinivasan.pdf`](docs/249_ISA_Proposal_VaishanthSrinivasan.pdf) |
 
 ---
@@ -26,7 +27,8 @@ The braking model is a fixed **measuring instrument** — a standard, published 
 ## Two honesty notes (read these first)
 
 1. **Collision outcomes are *computed*, not observed.** Replayed KITTI footage cannot react to a braking decision, so safety is derived from the braking model, not measured in the world. That is exactly why the braking model is a fixed, published instrument, and why results are shown under a sensitivity sweep (and, in Phase B, three decision rules).
-2. **The CPU run is a *proxy* for embedded-class compute, not a measured embedded board.** The 4-thread CPU point (`cpu4_embedded_proxy`) stands in for a power-limited processor; it is not a Jetson. A real Jetson TX1 point (H4) can be appended later via `--hardware-name`.
+2. **The CPU run is a *proxy* for embedded-class compute, not a measured embedded board.** The 4-thread and 2-thread CPU points (`cpu4_embedded_proxy`, `cpu2_embedded_proxy`) stand in for a power-limited processor; neither is a Jetson. A real board (H4) can be appended later via `--hardware-name`.
+3. **Laptop timing is noisy.** A laptop throttles when hot, and that noise lands straight in p99. We control it with a protocol (plugged in, Best-performance power mode, apps closed, 30 s cooldown between configs, each config run twice and the median kept, GPU temp/clock logged) — see Step 5. It is still a laptop, not a lab bench.
 
 ---
 
@@ -70,20 +72,21 @@ KITTI frames ─► detect.py ─► metrics.py ─► analyze.py ─► plots.p
 | Module | Role |
 |---|---|
 | [`src/kitti.py`](src/kitti.py) | Load KITTI Tracking labels/calib/frames; GT boxes + ranges + ignore regions |
-| [`src/detect.py`](src/detect.py) | Run pretrained YOLO (COCO weights) → detections CSV per config |
+| [`src/export_trt.py`](src/export_trt.py) | Build TensorRT FP16 + INT8 engines (INT8 calibrated on KITTI testing frames) |
+| [`src/detect.py`](src/detect.py) | Run pretrained YOLO / TRT engines (COCO weights) → detections CSV per config |
 | [`src/metrics.py`](src/metrics.py) | IoU matching, AP50 (VOC), recall-vs-range, detection horizon `R_m` |
 | [`src/latency.py`](src/latency.py) | p50/p99 timing per hardware; saves raw samples for Phase B |
 | [`src/braking.py`](src/braking.py) | The braking math above (pure, fixed instrument) |
 | [`src/analyze.py`](src/analyze.py) | Join accuracy + latency → `v_max`, pairwise `v*`, ranks, sensitivity sweeps |
 | [`src/plots.py`](src/plots.py) | Figures F1–F5 |
 
-**No training.** Detectors are COCO-pretrained (`yolo11n/s/m`, fallback `yolov8n/s/m`). COCO car/bus/truck are treated as one "vehicle" class and matched class-agnostically against KITTI Car/Van.
+**No training.** Detectors are COCO-pretrained (`yolo11n/s/m`, fallback `yolov8n/s/m`) at three precisions — `fp32` (PyTorch), `fp16` and `int8` (TensorRT engines), all at a fixed input size `(384, 1280)`. COCO car/bus/truck are treated as one "vehicle" class and matched class-agnostically against KITTI Car/Van.
 
 ---
 
 ## Data
 
-KITTI Tracking **training** split, all 21 sequences (0000–0020, ~8k frames). Download is registration-gated (cvlibs.net); check `/data/cmpe249-fa26` on the HPC first.
+KITTI Tracking **training** split, all 21 sequences (0000–0020, ~8k frames) for evaluation. Download is registration-gated (cvlibs.net, ~15 GB images). Keep it in the **WSL filesystem** (e.g. `~/data/kitti`), not under `/mnt/c` (cross-filesystem reads are very slow). Also grab ~300 frames from the **testing** sequences for INT8 calibration only (never evaluated on, never calibrated on the evaluation frames).
 
 - **Ground truth** = classes **Car, Van**, occlusion ≤ 1. GT range = `sqrt(x² + z²)` from the 3D label (camera frame).
 - **Ignore** (neither TP nor FP) = **Truck, DontCare**, plus heavily/fully occluded (2/3) Car/Van.
@@ -105,55 +108,39 @@ Every number is produced by a script and lives in a CSV under `results/` — **n
 | `results/ranks.csv` | AP rank vs `v_max` rank (the rank flip) |
 | `results/sensitivity.csv`, `results/vstar_scale.csv` | sweeps over `a` and latency scale |
 
-Figures (`figures/`, 300 dpi): **F1** accuracy vs latency · **F2** detection horizon · **F3 (main result)** safety margin vs speed with crossovers · **F4** rank table · **F5** `v*` vs latency scale.
+Figures (`figures/`, 300 dpi): **F1** accuracy vs latency · **F2** detection horizon · **F3 (main result)** safety margin vs speed with crossovers · **F4** rank table · **F5** `v*` vs latency scale · **F6** offline vs streaming AP · **F7** monocular range error.
 
 The headline check: on the fast GPU the AP ranking and the `v_max` ranking **agree** (accuracy wins); on the CPU embedded proxy they **flip** (speed wins), and `analyze.py` prints this verdict per hardware.
 
 ---
 
-## How to reproduce (Phase A)
+## How to reproduce (laptop, WSL2)
 
-**Environment (HPC head node — GPU nodes have no internet):**
+**Environment** (run inside WSL2; the 5070 Ti is Blackwell, so PyTorch must be the CUDA 12.8+ build):
 ```bash
-bash env/setup_hpc.sh          # conda env "ms2m", deps, pre-fetch YOLO weights
-# edit configs/exp.yaml: set paths.data_root to the KITTI location
+bash env/setup_wsl.sh          # venv, cu128 torch, ultralytics, tensorrt; writes results/env.txt
+# edit configs/exp.yaml: set paths.data_root (and paths.calib_images for INT8)
 ```
 
-**1 · Braking math (no GPU needed):**
+**Everything, end to end:**
 ```bash
-pytest tests/ -q
+bash scripts/run_all.sh        # engines → detect → metrics → latency → analyze → Phase B → figures → demo
 ```
 
-**2 · Check the KITTI loader:**
+Or step by step:
 ```bash
-python -m src.kitti --data-root $DATA_ROOT --samples 3   # writes figures/check_gt_*.png
+pytest tests/ -q                                             # 1 · braking math + all logic (no GPU)
+python -m src.kitti --data-root ~/data/kitti --samples 3      # 2 · loader check -> figures/check_gt_*.png
+python -m src.export_trt --config configs/exp.yaml            # 3a · build FP16 + INT8 engines
+python -m src.detect --model yolo11n --prec int8 --config configs/exp.yaml   # 3b · detections (loop 3×3)
+python -m src.metrics --config configs/exp.yaml              # 4 · AP50 + R_m
+python -m src.latency --model yolo11n --prec fp32 --device cuda:0 --config configs/exp.yaml  # 5 · H1 GPU
+python -m src.latency --model yolo11n --prec fp32 --device cpu --cpu-threads 4 --config configs/exp.yaml  # 5 · H2 proxy
+python -m src.analyze --config configs/exp.yaml             # 6 · braking analysis
+python -m src.plots --results results --figures figures      # 7 · figures
 ```
 
-**3 · Detections (GPU, all 6 configs):**
-```bash
-sbatch slurm/detect.sbatch
-```
-
-**4 · Accuracy + detection horizon:**
-```bash
-python -m src.metrics --config configs/exp.yaml --data-root $DATA_ROOT
-```
-
-**5 · Latency (run per hardware):**
-```bash
-sbatch slurm/latency.sbatch                                              # H1 HPC GPU
-python -m src.latency --model yolo11n --prec fp32 --device cpu --cpu-threads 4 --data-root $DATA_ROOT   # H3 CPU proxy
-```
-
-**6 · Braking analysis:**
-```bash
-python -m src.analyze --config configs/exp.yaml
-```
-
-**7 · Figures:**
-```bash
-python -m src.plots --results results --figures figures
-```
+**Latency protocol (Step 5, laptop):** plugged in, Windows power mode = Best performance, other apps closed. Each config runs **twice** with a **30 s cooldown** between (`--repeat 2 --pause 30`), and the median run (by p50) is kept; the GPU temp/SM-clock are logged to `runs.csv`. If the two p50s differ by > 10%, it warns so you can re-run cooler.
 
 Every run appends one row to `experiments/runs.csv` (timestamp, git hash, device, model, precision, output file) — **no result counts without a row.**
 
@@ -165,7 +152,7 @@ Every run appends one row to `experiments/runs.csv` (timestamp, git hash, device
 2. **CPU proxy, not a measured embedded board.** `cpu4_embedded_proxy` approximates power-limited compute; it is not a Jetson. H4 leaves a hook to append a real board.
 3. **Stationary-obstacle scenario.** Only a stopped lead vehicle (worst case for AEB) is modeled; moving-lead dynamics are out of scope for Phase A.
 4. **A single dataset.** KITTI is daytime, clear, mostly urban. Latency matters most at highway speed, so claims are bounded to the observed range (a typical-highway 30 m/s point is reported separately in Phase B).
-5. **No INT8.** Only FP32 and FP16 are measured. INT8/TensorRT is stretch-only (BUILD_SPEC 10.8).
+5. **Laptop timing noise.** Latency is measured on a thermally-throttling laptop, not a lab bench. The Step 5 protocol (power mode, cooldowns, run-twice-keep-median, thermal logging) controls it, and the p50 spread across repeats is logged — but it remains a laptop. If TensorRT INT8 won't build on this hardware, the fallback is PyTorch FP16 with INT8 dropped (noted in `runs.csv`).
 
 ---
 
@@ -174,12 +161,13 @@ Every run appends one row to `experiments/runs.csv` (timestamp, git hash, device
 ```
 .
 ├── README.md
-├── BUILD_SPEC.md              # the 3-day build plan this repo implements
-├── configs/exp.yaml           # models, precisions, braking constants, paths
-├── env/requirements.txt  env/setup_hpc.sh
-├── src/                       # kitti, detect, metrics, latency, braking, analyze, plots
-├── slurm/detect.sbatch  slurm/latency.sbatch
-├── tests/                     # braking, kitti, detect, metrics, latency, analyze, plots
+├── BUILD_SPEC.md              # the build plan this repo implements
+├── configs/exp.yaml           # models, precisions, imgsz, braking constants, paths
+├── env/requirements.txt  env/setup_wsl.sh
+├── scripts/run_all.sh         # runs every step end to end
+├── src/                       # kitti, export_trt, detect, metrics, latency, braking,
+│                              #   analyze, plots, demo + Phase B (bootstrap, streaming_ap, range_routes, ...)
+├── tests/                     # one test module per src module
 ├── results/  figures/         # produced by the scripts
 ├── experiments/runs.csv       # one row per run
 └── docs/                      # proposal, literature survey, novelty audit
@@ -189,7 +177,7 @@ Every run appends one row to `experiments/runs.csv` (timestamp, git hash, device
 
 ## Phase B (A+ extensions) and future work
 
-Gated on F3 existing with real numbers, in order (BUILD_SPEC §10): bootstrap confidence intervals · streaming AP · three monocular range routes · tracker + Kalman + looming TTC · three decision rules (stopping-distance, RSS, AEB-TTC) · real KITTI-speed exposure · p50-vs-p99. **Stretch:** TensorRT INT8, a real Jetson TX1 latency point, IEEE-style report draft.
+Gated on F3 existing with real numbers, in order (BUILD_SPEC §10): bootstrap confidence intervals · streaming AP · three monocular range routes · tracker + Kalman + looming TTC · three decision rules (stopping-distance, RSS, AEB-TTC) · real KITTI-speed exposure · p50-vs-p99. **Stretch:** an extra hardware point (HPC GPU or Jetson TX1), IEEE-style report draft.
 
 ## References
 

@@ -257,6 +257,30 @@ def fig_streaming_ap(results_dir, figures_dir):
     return _save(fig, figures_dir, "F6_streaming_ap.png")
 
 
+# --- F7: monocular range error per bin (Phase B 10.3) -----------------------
+def fig_range_error(results_dir, figures_dir):
+    re = _read(results_dir, "range_error.csv")
+    if re is None:
+        return None
+    re = re.copy()
+    for col in ("median_abs_err", "p95_abs_err"):
+        re[col] = pd.to_numeric(re[col], errors="coerce")
+    routes = list(dict.fromkeys(re["route"]))
+    fig, ax = plt.subplots(figsize=(8, 6))
+    for i, route in enumerate(routes):
+        sub = re[re["route"] == route].sort_values("bin_center")
+        color = MODEL_COLORS[i % len(MODEL_COLORS)]
+        ax.plot(sub["bin_center"], sub["median_abs_err"], marker="o",
+                color=color, linewidth=2, label=f"{route} (median)")
+        ax.plot(sub["bin_center"], sub["p95_abs_err"], marker="^", linestyle="--",
+                color=color, linewidth=1.5, alpha=0.7, label=f"{route} (p95)")
+    ax.set_xlabel("GT range (m)")
+    ax.set_ylabel("absolute range error (m)")
+    ax.set_title("Monocular range error by distance")
+    ax.legend(loc="upper left", fontsize=9)
+    return _save(fig, figures_dir, "F7_range_error.png")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Render all figures (Step 7).")
     ap.add_argument("--results", default="results")
@@ -270,6 +294,7 @@ def main(argv=None):
     fig_rank_table(args.results, args.figures)
     fig_vstar_scale(args.results, args.figures)
     fig_streaming_ap(args.results, args.figures)
+    fig_range_error(args.results, args.figures)
     print("done.")
 
 

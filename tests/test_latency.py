@@ -35,8 +35,11 @@ def test_resolve_hardware_name():
 def test_validate_precision():
     with pytest.raises(ValueError):
         latency.validate_precision("cpu", "fp16")
+    with pytest.raises(ValueError):
+        latency.validate_precision("cpu", "int8")  # CPU proxy is fp32 only
     latency.validate_precision("cpu", "fp32")      # ok
     latency.validate_precision("cuda", "fp16")     # ok
+    latency.validate_precision("cuda", "int8")     # ok
 
 
 def test_measure_latency_counts_and_cycles():

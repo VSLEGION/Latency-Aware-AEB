@@ -1,7 +1,8 @@
 # BUILD_SPEC — "Milliseconds to Meters" (3-day build)
 
 > **For Claude Code.** You are building a class project for CMPE 249 (Intelligent Autonomous Systems, SJSU).
-> The student presents in **3 days**. He's a beginner at ML with an aerospace background, so explain
+> **Everything runs on the student's laptop (RTX 5070 Ti, Windows + WSL2).**
+> The student presents in **2 days**. He's a beginner at ML with an aerospace background, so explain
 > what you're doing in plain language and use short steps. **Always choose the simplest working version.**
 > Finish each step, check it, commit it, then start the next one.
 
@@ -68,20 +69,22 @@ driving speeds (speed wins). If `T_A <= T_B` there is no crossover (A dominates)
 
 ---
 
-## 3. Environment: SJSU HPC (primary) + laptop
+## 3. Environment: laptop, RTX 5070 Ti (12 GB) in WSL2
 
-**Read `/data/cmpe249-fa26/README` first. If it disagrees with this section, the README wins.**
+The 5070 Ti is a **Blackwell** GPU (compute capability 12.0). Older PyTorch/CUDA builds will **not** see it.
 
-- Connect to the SJSU VPN, then SSH to the HPC head node (hostname is in the README / class tutorial).
-- Work folder: `/data/cmpe249-fa26/students/<SJSUID>/ms2m` (create it).
-- **GPU nodes have no internet.** On the head node: create the conda env, `pip install`, download the
-  YOLO weights, and download the data. Run compute through SLURM (`srun`/`sbatch`, as the README describes).
-- **Check whether KITTI is already in `/data/cmpe249-fa26`** before downloading anything.
+1. Windows side: install an up-to-date NVIDIA driver (the GPU driver is shared into WSL, so **don't** install a Linux driver inside WSL). Install WSL2 with Ubuntu 22.04 or 24.04.
+2. Inside WSL: `nvidia-smi` must show the 5070 Ti. If it doesn't, stop and fix this first.
+3. Create a venv or conda env with Python 3.11. Install PyTorch from the **CUDA 12.8 (cu128) or newer** wheel index
+   (check pytorch.org for the current command), then
+   `pip install ultralytics numpy pandas matplotlib pyyaml tqdm opencv-python-headless pytest`.
+4. TensorRT (for FP16/INT8 engines): `pip install tensorrt` (a version that supports Blackwell, i.e. 10.8+), plus `onnx onnxslim`.
+   Ultralytics can also auto-install it during the first `export(format="engine")`.
+5. Verify: `torch.cuda.is_available()` → True, `torch.cuda.get_device_name()` → 5070 Ti, and one test
+   `YOLO("yolo11n.pt").predict(img, device=0)` works. Save the GPU name, driver version, and torch/TensorRT versions to `results/env.txt`.
 
-Env (`env/requirements.txt`): `torch torchvision ultralytics numpy pandas matplotlib pyyaml tqdm opencv-python-headless pytest`.
-Python 3.10/3.11. Verify that `torch.cuda.is_available()` returns True on a GPU node and save the `nvidia-smi` GPU name.
-
-Laptop (RTX 5070 Ti, Windows → use WSL2): used **only** to run `latency.py` (Step 5) as a second hardware point.
+Keep the repo and the data **inside the WSL filesystem** (e.g. `~/ms2m`, `~/data/kitti`), not under `/mnt/c/`. Reading files across to Windows is very slow.
+Store everything in `env/setup_wsl.sh` so it can be rerun.
 
 ---
 
@@ -89,8 +92,9 @@ Laptop (RTX 5070 Ti, Windows → use WSL2): used **only** to run `latency.py` (S
 
 Needed: `data_tracking_image_2` (left color images), `data_tracking_label_2`, `data_tracking_calib`,
 and `data_tracking_oxts` (ego speed, used in Phase B 10.6).
-(If it's not already on HPC, download from cvlibs.net. Registration is required, so ask the student to
-do this part.) Use all 21 training sequences (0000–0020, ~8k frames).
+Download from cvlibs.net. Registration is required, so ask the student to do this part. That's roughly 15 GB for the images.
+Use all 21 **training** sequences (0000–0020, ~8k frames) for evaluation. Use ~300 frames from the **testing**
+sequences only as INT8 calibration images (never evaluate on them, and never calibrate on the evaluation frames).
 
 Labels: one line per object per frame. Use classes **Car, Van** as ground truth (GT). Treat **Truck,
 DontCare** as *ignore* regions, meaning detections there are neither true positives nor false positives.
@@ -107,7 +111,9 @@ against the GT vehicles.
 ```
 ms2m/
   README.md               # what, why, how to reproduce, honest limitations
-  env/requirements.txt  env/setup_hpc.sh
+  env/requirements.txt  env/setup_wsl.sh
+  scripts/run_all.sh      # runs every step end to end
+  src/export_trt.py       # builds TensorRT FP16 + INT8 engines
   configs/exp.yaml        # models, precisions, imgsz, k, t_sys, a, paths
   src/kitti.py            # load labels/calib/frames
   src/detect.py           # run detectors, save detections
@@ -124,7 +130,6 @@ ms2m/
   src/rules.py            # Phase B: 3 decision rules (R1 lives in braking.py)
   src/exposure.py         # Phase B: real KITTI ego speeds vs v_max
   report/                 # Phase B: written report draft
-  slurm/detect.sbatch  slurm/latency.sbatch
   tests/test_braking.py  tests/test_metrics.py
   results/  figures/  experiments/runs.csv
 ```
@@ -134,16 +139,22 @@ ms2m/
 ## 6. Build steps (each has a "done when" check)
 
 **Step 1: Setup.** Create the env, repo, and `runs.csv`; run `pytest` on the braking tests (write `braking.py` first, since it's pure math).
-*Done when:* braking tests pass and CUDA is visible on a GPU node.
+*Done when:* braking tests pass and the 5070 Ti is visible from PyTorch inside WSL.
 
 **Step 2: KITTI loader.** `kitti.py` returns, for each (seq, frame): image path, GT boxes, GT ranges, and ignore boxes.
 *Done when:* you print counts per sequence and draw GT boxes plus range on 3 sample frames, saved to `figures/check_gt_*.png`.
 
-**Step 3: Detection runs (HPC GPU, sbatch).** Configs = models `yolo11n, yolo11s, yolo11m` (fall back to
-`yolov8n/s/m` if needed) × precision `fp32, fp16` (`half=True`), `imgsz=1280` (KITTI images are wide,
-and far cars disappear at 640), `conf=0.001` for AP, `iou=0.7`. Save `results/detections/{model}_{prec}.csv`
-(seq, frame, x1,y1,x2,y2, score, cls).
-*Done when:* 6 files exist and the row counts look sane.
+**Step 3a: Build TensorRT engines (`export_trt.py`).** For each model `yolo11n, yolo11s, yolo11m` (fall back to `yolov8n/s/m` if needed):
+- `model.export(format="engine", half=True, imgsz=(384,1280), device=0)` → FP16 engine
+- `model.export(format="engine", int8=True, imgsz=(384,1280), data=<calib yaml>, device=0)` → INT8 engine, calibrated on the ~300 KITTI *testing* frames (write a small dataset yaml pointing at them)
+
+Fixed input size `(384,1280)` (height, width) everywhere, because KITTI frames are 375×1242. Use the same size for PyTorch runs.
+*Fallback:* if TensorRT won't build after two tries, use PyTorch `half=True` for FP16, drop INT8, and note it in the README.
+
+**Step 3b: Detection runs (laptop GPU).** Configs = 3 models × 3 precisions:
+`fp32` (PyTorch `.pt`), `fp16` (TRT engine), `int8` (TRT engine). Use `conf=0.001` for AP and `iou=0.7`.
+Save `results/detections/{model}_{prec}.csv` (seq, frame, x1,y1,x2,y2, score, cls).
+*Done when:* 9 files exist, the row counts look sane, and INT8 AP is a bit lower than FP32 (if it's much lower, check the calibration).
 
 **Step 4: Accuracy and detection horizon (`metrics.py`).**
 - Greedy IoU≥0.5 matching per frame, highest score first, with ignore handling.
@@ -153,24 +164,30 @@ and far cars disappear at 640), `conf=0.001` for AP, `iou=0.7`. Save `results/de
 - Unit test the matcher on a hand-made 2-frame example.
 *Done when:* larger models show higher AP and larger R_m (if not, investigate before moving on).
 
-**Step 5: Latency (`latency.py`).** For each model × precision: batch size 1, real KITTI frames, `imgsz=1280`,
+**Step 5: Latency (`latency.py`).** For each model × precision: batch size 1, real KITTI frames, `imgsz=(384,1280)`,
 50 warmup + 500 timed runs. Time the full `model.predict` call (preprocess + inference + NMS) with
 `torch.cuda.synchronize()` around it. Record p50, p99, mean, and the hardware name → append to `results/latency.csv`.
 Also save **every raw timing sample** to `results/latency_raw/{hardware}_{model}_{prec}.npy` (Phase B needs them).
 Run it on:
-- **H1: HPC GPU** (fp32 + fp16)
-- **H2: Laptop RTX 5070 Ti** (fp32 + fp16)
-- **H3: CPU, 4 threads** (`torch.set_num_threads(4)`, fp32 only), labeled `cpu4_embedded_proxy`
-- **H4 (optional):** a Jetson TX1. Leave a `--hardware-name` flag so measured numbers can be appended later.
+- **H1: Laptop GPU, RTX 5070 Ti** — fp32, fp16-TRT, int8-TRT (9 configs)
+- **H2: Laptop CPU, 4 threads** (`torch.set_num_threads(4)`, fp32 PyTorch, `device="cpu"`), labeled `cpu4_embedded_proxy` (3 configs). This is the "weak car computer" stand-in.
+- **H3: Laptop CPU, 2 threads** (same, labeled `cpu2_embedded_proxy`). Optional: a second, slower embedded-class point.
+- **H4 (optional):** SJSU HPC GPU or a Jetson TX1. Leave a `--hardware-name` flag so numbers can be appended later.
 
-*Done when:* `latency.csv` has ≥ 15 rows across ≥ 2 hardware types (H1 + H3 are the minimum).
+**Laptop timing protocol** (laptops slow down when hot, and this noise lands straight in p99):
+plugged in, Windows power mode = Best performance, other apps closed, and a 30 s pause between configs.
+Log the GPU temperature and SM clock (`nvidia-smi --query-gpu=temperature.gpu,clocks.sm --format=csv`) before and after each config.
+**Run each config twice.** If the two p50s differ by > 10%, run it a third time and keep the median run. Note this in the README.
+Detection accuracy doesn't depend on hardware, so the GPU detections from Step 3b are reused for H2/H3 (CPU runs fp32 only).
+
+*Done when:* `latency.csv` covers H1 (9 configs) + H2 (3 configs) at minimum.
 
 **Step 6: Braking analysis (`analyze.py`).** Join AP/R_m with latency per hardware. Compute `T_mh`,
 `v_max`, and pairwise `v_star` for every pair. Rank models by AP and by v_max, separately per hardware.
 Outputs: `results/braking.csv`, `results/crossovers.csv`, `results/ranks.csv`.
 Also run sensitivity sweeps: `a` in {4.8, 6.0, 7.2}, and a **latency scale** factor in {1, 2, 5, 10, 20} applied
 to H1 latencies (this shows v\* falling as hardware gets slower).
-*Done when:* the ranks table exists and you can state in one sentence whether the rankings flip on H3 vs H1.
+*Done when:* the ranks table exists and you can state in one sentence whether the rankings flip on the CPU proxy (H2) vs the GPU (H1).
 
 **Step 7: Figures (`plots.py`).** One clean PNG per figure, 300 dpi, large fonts, short titles.
 - **F1** AP50 vs p99 latency, with color = hardware and marker = model.
@@ -188,7 +205,7 @@ Kalman-filtered range and TTC from Section 10.4.
 
 **Step 9: README.** Cover the claim, method (Section 2), results table, figures, how to reproduce (exact commands), and limitations:
 counterfactual braking, CPU proxy instead of a measured embedded board, stationary-obstacle scenario, a single
-dataset, and no INT8.
+dataset, and laptop timing noise (with the protocol used to control it).
 
 ---
 
@@ -199,13 +216,13 @@ dataset, and no INT8.
 3. The gap: the nearest latency-aware work (streaming AP and similar) runs on desktop GPUs and reports accuracy, not a physical outcome
 4. Pipeline diagram: *camera → detector → tracker + Kalman filter → range/TTC → decision rule → BRAKE*, with latency entering at the decision. The decision layer is a fixed instrument.
 5. The one equation: `v* = ΔR / ΔT`, and why `a` and actuation delay cancel
-6. Setup: KITTI tracking, 3 YOLO sizes × 2 precisions, 3 hardware types, 3 decision rules
+6. Setup: KITTI tracking, 3 YOLO sizes × 3 precisions (FP32 / FP16 / INT8), laptop GPU vs CPU proxy, 3 decision rules
 7. F1 + F2: accuracy vs latency, and the detection horizon
 8. F6: streaming AP. Latency-aware accuracy already changes the leaderboard.
 9. **F3: the main result** (with bootstrap error bars). Crossover speeds on GPU vs the embedded proxy.
 10. F4 + F8: the rank flip holds under all 3 decision rules (robustness)
 11. F5 + F9: v\* falls as hardware slows, and how much real KITTI driving would be unsafe
-12. Limitations (counterfactual outcomes, CPU proxy, stationary obstacle) + future work (real Jetson/Orin, INT8, uncertainty propagation) + demo video
+12. Limitations (counterfactual outcomes, CPU proxy, stationary obstacle) + future work (real Jetson/Orin, closed-loop simulation e.g. CARLA, uncertainty propagation) + demo video
 
 ---
 
@@ -213,8 +230,8 @@ dataset, and no INT8.
 
 | When | Do |
 |---|---|
-| **Day 1** | Phase A Steps 1–5. Use an interactive GPU session to debug, then sbatch the detection runs **and** the tracking run (10.4) together. Start CPU latency runs overnight. |
-| **Day 2 morning** | Steps 6–7 → **F3 locked by noon.** Laptop latency run in parallel. |
+| **Day 1** | Phase A Steps 1–5. Start the KITTI download first (it's the slowest part). Build the engines, run detections, and run tracking (10.4) on the GPU while writing metrics code. **Start the CPU latency runs overnight** (they're slow). |
+| **Day 2 morning** | Steps 6–7 → **F3 locked by noon.** |
 | **Day 2 afternoon/night** | Phase B: 10.1 → 10.2 → 10.3 → 10.4 → 10.5 → 10.6. |
 | **Day 3 morning** | Final figures, Step 8 demo, README. **Freeze all numbers by noon.** |
 | **Day 3 afternoon** | Slides (Section 7), Q&A prep (Section 11), **rehearse twice with a timer.** |
@@ -223,11 +240,11 @@ dataset, and no INT8.
 
 ## 9. Priority list (cut from the bottom if behind)
 
-**Must have (Phase A):** braking math + tests · detections for 3 models · AP50 + R_m · latency on HPC GPU and CPU proxy · F3 · rank table · demo video · slides.
-**A+ (Phase B, in order):** bootstrap CIs · streaming AP · 3 decision rules · Kalman + looming TTC · 3 range routes · real-speed exposure · p50-vs-p99 comparison · fp16 · laptop GPU.
-**Stretch (only if everything above is done):** TensorRT INT8 on the HPC GPU · real Jetson TX1 latency · report draft.
+**Must have (Phase A):** braking math + tests · detections for 3 models · AP50 + R_m · FP32 + INT8 on the laptop GPU · latency on laptop GPU and CPU proxy · F3 · rank table · demo video · slides.
+**A+ (Phase B, in order):** bootstrap CIs · streaming AP · 3 decision rules · Kalman + looming TTC · 3 range routes · real-speed exposure · p50-vs-p99 comparison · FP16 engines · 2-thread CPU point.
+**Stretch (only if everything above is done):** HPC GPU or Jetson TX1 as an extra hardware point · report draft.
 
-If a step fails twice, stop and pick the simpler fallback (e.g. drop fp16, drop the laptop, or use 5 sequences instead of 21). **Finishing on time matters more than finishing everything.**
+If a step fails twice, stop and pick the simpler fallback (e.g. drop FP16, fall back from TensorRT to PyTorch, or use 5 sequences instead of 21). **Finishing on time matters more than finishing everything.**
 
 ---
 
@@ -287,8 +304,7 @@ Also report the result at a typical highway speed (30 m/s), since KITTI is mostl
 Recompute v_max with p50 instead of p99, and report `Δv_max = v_max(p50) - v_max(p99)` per config → one small table. This is the "why p99" slide: averages hide the worst frames.
 
 ### 10.8 Stretch only
-- TensorRT export on the HPC GPU: `model.export(format="engine", half=True)` and `int8=True` (with KITTI calibration images). This adds an INT8 point to F1/F3.
-- Real Jetson TX1 latency: run `latency.py --hardware-name jetson_tx1` and append the results.
+- An extra hardware point: run `latency.py --hardware-name hpc_gpu` (or `jetson_tx1`) and append the results.
 - Report draft in `report/report.md` (IEEE structure: abstract, intro, related work, method, experiments, results, limitations, conclusion), written from the CSVs.
 
 ---
