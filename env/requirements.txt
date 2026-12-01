@@ -1,0 +1,14 @@
+# Milliseconds to Meters — Python environment (BUILD_SPEC Section 3)
+# Python 3.10 / 3.11 on the SJSU HPC. Install on the head node (GPU nodes
+# have no internet). Pin torch/torchvision to the CUDA build the cluster
+# README specifies.
+torch
+torchvision
+ultralytics
+numpy
+pandas
+matplotlib
+pyyaml
+tqdm
+opencv-python-headless
+pytest

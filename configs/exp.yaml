@@ -1,0 +1,48 @@
+# Milliseconds to Meters — experiment config (BUILD_SPEC Section 2 & 5)
+# Every script reads constants from here. No magic numbers in code.
+
+# --- Models and precision (Step 3) ---
+models: [yolo11n, yolo11s, yolo11m]   # fall back to yolov8n/s/m if needed
+precisions: [fp32, fp16]              # fp16 => Ultralytics half=True
+imgsz: 1280                           # KITTI images are wide; far cars vanish at 640
+conf_ap: 0.001                        # low conf for AP sweep (Step 4)
+conf_op: 0.25                         # operating threshold for recall-vs-range / R_m
+iou_nms: 0.7                          # NMS IoU for detection
+iou_match: 0.5                        # IoU threshold for GT<->detection matching
+
+# --- Braking instrument (Section 2) ---
+k_confirm: 3            # confirmation frames
+camera_hz: 10          # camera frame rate -> period 0.1 s
+t_sys: 0.4             # 0.2 + (k-1)*0.1, fixed system delay (s)
+a_nominal: 6.0         # braking deceleration (m/s^2)
+a_sweep: [4.8, 6.0, 7.2]        # +/-20% sensitivity sweep
+latency_scale: [1, 2, 5, 10, 20]  # applied to H1 latencies (Step 6)
+
+# --- Detection horizon / range binning (Step 4) ---
+range_bin_m: 5         # 5 m bins
+range_max_m: 80        # 0..80 m
+recall_threshold: 0.5  # R_m = farthest bin where recall >= 0.5
+recall_threshold_sensitivity: 0.7
+
+# --- Data (Section 4) ---
+dataset: kitti_tracking
+split: training
+sequences: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]  # 0000-0020
+gt_classes: [Car, Van]            # ground-truth vehicle classes
+ignore_classes: [Truck, DontCare] # neither TP nor FP
+max_occlusion: 1                  # skip occlusion 2 (heavy) / 3 (full)
+coco_vehicle_classes: [2, 5, 7]   # car, bus, truck -> "vehicle" (class-agnostic)
+
+# --- Latency (Step 5) ---
+latency_warmup: 50
+latency_timed: 500
+cpu_threads: 4         # H3 embedded proxy: torch.set_num_threads(4)
+
+# --- Paths (relative to repo root; edit the data root on HPC) ---
+paths:
+  data_root: /data/cmpe249-fa26/kitti_tracking   # check README; KITTI may already be here
+  results: results
+  figures: figures
+  detections: results/detections
+  latency_raw: results/latency_raw
+  runs_csv: experiments/runs.csv
